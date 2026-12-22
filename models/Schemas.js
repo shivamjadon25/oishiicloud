@@ -1,0 +1,175 @@
+import mongoose from 'mongoose';
+
+const IngredientSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true },
+    qty: { type: Number, required: true },
+    unit: { type: String, required: true },
+    cost: { type: Number, required: true },
+  },
+  { _id: false }
+);
+
+const DishSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    name: { type: String, required: true },
+    category: {
+      type: String,
+      enum: ['Bento', 'Ramen', 'Sushi', 'Sides', 'Drinks'],
+      required: true,
+    },
+    description: { type: String, default: '' },
+    image: { type: String, default: '' },
+    sellingPrice: { type: Number, required: true },
+    prepTimeMins: { type: Number, default: 15 },
+    dietType: { type: String, enum: ['veg', 'egg', 'non-veg'], default: 'veg' },
+    isVisible: { type: Boolean, default: true },
+    inStock: { type: Boolean, default: true },
+    dailyTarget: { type: Number, default: 20 },
+    soldToday: { type: Number, default: 0 },
+    ingredients: { type: [IngredientSchema], default: [] },
+    steps: { type: [String], default: [] },
+    packingNote: { type: String, default: '' },
+  },
+  { timestamps: true }
+);
+
+const OrderItemSchema = new mongoose.Schema(
+  {
+    dishId: { type: String, required: true },
+    name: { type: String, required: true },
+    qty: { type: Number, required: true },
+    unitPrice: { type: Number, required: true },
+    notes: { type: String },
+  },
+  { _id: false }
+);
+
+const CoordsSchema = new mongoose.Schema(
+  {
+    lat: { type: Number, required: true },
+    lng: { type: Number, required: true },
+  },
+  { _id: false }
+);
+
+const OrderSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    customerName: { type: String, required: true },
+    customerPhone: { type: String, required: true, index: true },
+    deliveryAddress: { type: String, required: true },
+    customerCoords: { type: CoordsSchema },
+    distanceKm: { type: Number },
+    fulfillment: { type: String, enum: ['delivery', 'pickup'], default: 'delivery' },
+    paymentMethod: { type: String, enum: ['UPI', 'Card', 'COD'], default: 'UPI' },
+    items: { type: [OrderItemSchema], required: true },
+    subtotal: { type: Number, required: true },
+    deliveryFee: { type: Number, default: 0 },
+    total: { type: Number, required: true },
+    status: {
+      type: String,
+      enum: ['pending', 'accepted', 'preparing', 'out_for_delivery', 'delivered', 'declined'],
+      default: 'pending',
+    },
+    estimatedDeliveryMins: { type: Number, default: 30 },
+    declineReason: { type: String },
+  },
+  { timestamps: true }
+);
+
+const CustomerSchema = new mongoose.Schema(
+  {
+    phone: { type: String, required: true, unique: true },
+    name: { type: String, required: true },
+    address: { type: String, required: true },
+    landmark: { type: String },
+    coords: { type: CoordsSchema },
+    distanceKm: { type: Number },
+  },
+  { timestamps: true }
+);
+
+const EarningSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    date: { type: String, required: true },
+    title: { type: String, required: true },
+    channel: { type: String, required: true },
+    ordersCount: { type: Number, default: 1 },
+    amount: { type: Number, required: true },
+  },
+  { timestamps: true }
+);
+
+const ExpenseSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    date: { type: String, required: true },
+    title: { type: String, required: true },
+    category: { type: String, required: true },
+    amount: { type: Number, required: true },
+    notes: { type: String },
+  },
+  { timestamps: true }
+);
+
+const InventorySchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    name: { type: String, required: true },
+    category: { type: String, required: true },
+    stock: { type: Number, default: 0 },
+    parLevel: { type: Number, default: 5 },
+    unit: { type: String, default: 'kg' },
+    unitCost: { type: Number, default: 0 },
+  },
+  { timestamps: true }
+);
+
+const PrepTaskSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    shift: { type: String, enum: ['Opening', 'Service', 'Closing'], default: 'Opening' },
+    title: { type: String, required: true },
+    done: { type: Boolean, default: false },
+  },
+  { timestamps: true }
+);
+
+const ServiceCitySchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true },
+    name: { type: String, required: true },
+    address: { type: String, required: true },
+    lat: { type: Number, required: true },
+    lng: { type: Number, required: true },
+    radiusKm: { type: Number, default: 20 },
+    active: { type: Boolean, default: true },
+  },
+  { _id: false }
+);
+
+const KitchenSettingsSchema = new mongoose.Schema(
+  {
+    key: { type: String, default: 'default', unique: true },
+    manualKitchenOpen: { type: Boolean, default: true },
+    operatingHours: {
+      openTime: { type: String, default: '17:00' },
+      closeTime: { type: String, default: '02:00' },
+      autoSchedule: { type: Boolean, default: true },
+    },
+    serviceCities: { type: [ServiceCitySchema], default: [] },
+  },
+  { timestamps: true }
+);
+
+export const Dish = mongoose.model('Dish', DishSchema);
+export const Order = mongoose.model('Order', OrderSchema);
+export const Customer = mongoose.model('Customer', CustomerSchema);
+export const Earning = mongoose.model('Earning', EarningSchema);
+export const Expense = mongoose.model('Expense', ExpenseSchema);
+export const Inventory = mongoose.model('Inventory', InventorySchema);
+export const PrepTask = mongoose.model('PrepTask', PrepTaskSchema);
+export const KitchenSettings = mongoose.model('KitchenSettings', KitchenSettingsSchema);
