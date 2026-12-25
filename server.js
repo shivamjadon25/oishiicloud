@@ -699,6 +699,16 @@ app.post('/api/me/addresses', requireAuth, async (req, res) => {
       });
     }
 
+    const coordsRaw = req.body.coords;
+    const coords =
+      coordsRaw &&
+      typeof Number(coordsRaw.lat) === 'number' &&
+      typeof Number(coordsRaw.lng) === 'number' &&
+      Number.isFinite(Number(coordsRaw.lat)) &&
+      Number.isFinite(Number(coordsRaw.lng))
+        ? { lat: Number(coordsRaw.lat), lng: Number(coordsRaw.lng) }
+        : undefined;
+
     const newAddress = {
       id: `addr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       label: String(req.body.label || 'Home').trim() || 'Home',
@@ -706,6 +716,7 @@ app.post('/api/me/addresses', requireAuth, async (req, res) => {
       landmark: String(req.body.landmark || '').trim(),
       deliveryPhone,
       isDefault: makeDefault,
+      ...(coords ? { coords } : {}),
     };
 
     customer.addresses.push(newAddress);
@@ -749,6 +760,13 @@ app.patch('/api/me/addresses/:addressId', requireAuth, async (req, res) => {
         return res.status(400).json({ error: 'Enter a valid delivery phone number.' });
       }
       target.deliveryPhone = normalized;
+    }
+    if (req.body.coords && typeof req.body.coords === 'object') {
+      const lat = Number(req.body.coords.lat);
+      const lng = Number(req.body.coords.lng);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        target.coords = { lat, lng };
+      }
     }
     if (req.body.isDefault === true) {
       customer.addresses.forEach((a) => {
