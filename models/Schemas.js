@@ -16,8 +16,8 @@ const DishSchema = new mongoose.Schema(
     name: { type: String, required: true },
     category: {
       type: String,
-      enum: ['Bento', 'Ramen', 'Sushi', 'Sides', 'Drinks'],
       required: true,
+      trim: true,
     },
     description: { type: String, default: '' },
     image: { type: String, default: '' },
