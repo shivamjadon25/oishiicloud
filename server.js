@@ -1097,17 +1097,117 @@ app.delete('/api/expenses/:id', async (req, res) => {
 
 // Inventory & Prep Tasks
 app.post('/api/inventory', async (req, res) => {
-  const doc = await Inventory.create({ ...req.body, id: `inv-${Date.now()}` });
-  res.status(201).json(doc);
+  try {
+    const { logExpense = true, ...fields } = req.body || {};
+    const stock = Math.max(0, Number(fields.stock) || 0);
+    const unitCost = Math.max(0, Number(fields.unitCost) || 0);
+    const unit = String(fields.unit || 'kg').trim() || 'kg';
+    const name = String(fields.name || '').trim();
+
+    if (!name) return res.status(400).json({ error: 'Item name is required.' });
+
+    const doc = await Inventory.create({
+      ...fields,
+      id: `inv-${Date.now()}`,
+      name,
+      category: String(fields.category || 'Ingredients').trim() || 'Ingredients',
+      stock,
+      parLevel: Math.max(0, Number(fields.parLevel) || 0),
+      unit,
+      unitCost,
+    });
+
+    if (logExpense && stock > 0 && unitCost > 0) {
+      const amount = Math.round(stock * unitCost * 100) / 100;
+      await Expense.create({
+        id: `exp-${Date.now()}`,
+        date: new Date().toISOString().slice(0, 10),
+        title: `Inventory: ${name} (${stock} ${unit} @ ₹${unitCost}/${unit})`,
+        category: 'Inventory',
+        amount,
+        notes: 'Auto-logged from Inventory Manager',
+      });
+      const expenses = await Expense.find().sort({ createdAt: -1 }).limit(100).lean();
+      io.emit('expenses:updated', expenses);
+    }
+
+    const inventory = await Inventory.find().sort({ createdAt: -1 }).lean();
+    io.emit('inventory:updated', inventory);
+    res.status(201).json(doc);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 app.patch('/api/inventory/:id', async (req, res) => {
-  const updated = await Inventory.findOneAndUpdate(
-    { id: req.params.id },
-    { $set: req.body },
-    { new: true }
-  ).lean();
-  res.json(updated);
+  try {
+    const prev = await Inventory.findOne({ id: req.params.id }).lean();
+    if (!prev) return res.status(404).json({ error: 'Inventory item not found.' });
+
+    const { logExpense = false, restockQty, totalCostOverride, ...updates } = req.body || {};
+    const addedQty = Number(restockQty) || 0;
+    const nextUnitCost =
+      updates.unitCost !== undefined
+        ? Math.max(0, Number(updates.unitCost) || 0)
+        : Number(prev.unitCost) || 0;
+
+    if (addedQty > 0) {
+      updates.stock = Math.round(((Number(prev.stock) || 0) + addedQty) * 100) / 100;
+      updates.unitCost = nextUnitCost;
+    } else if (updates.stock !== undefined) {
+      updates.stock = Math.max(0, Math.round((Number(updates.stock) || 0) * 100) / 100);
+    }
+
+    const updated = await Inventory.findOneAndUpdate(
+      { id: req.params.id },
+      { $set: updates },
+      { new: true }
+    ).lean();
+
+    const stockDelta =
+      addedQty > 0
+        ? addedQty
+        : logExpense && updates.stock !== undefined
+        ? Math.max(0, updated.stock - (Number(prev.stock) || 0))
+        : 0;
+
+    if ((addedQty > 0 || logExpense) && stockDelta > 0) {
+      const amount =
+        totalCostOverride !== undefined && Number(totalCostOverride) > 0
+          ? Math.round(Number(totalCostOverride) * 100) / 100
+          : Math.round(stockDelta * nextUnitCost * 100) / 100;
+
+      if (amount > 0) {
+        await Expense.create({
+          id: `exp-${Date.now()}`,
+          date: new Date().toISOString().slice(0, 10),
+          title: `Restock: ${updated.name} (+${stockDelta} ${updated.unit} @ ₹${nextUnitCost}/${updated.unit})`,
+          category: 'Inventory',
+          amount,
+          notes: 'Auto-logged from Inventory Manager',
+        });
+        const expenses = await Expense.find().sort({ createdAt: -1 }).limit(100).lean();
+        io.emit('expenses:updated', expenses);
+      }
+    }
+
+    const inventory = await Inventory.find().sort({ createdAt: -1 }).lean();
+    io.emit('inventory:updated', inventory);
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/inventory/:id', async (req, res) => {
+  try {
+    await Inventory.deleteOne({ id: req.params.id });
+    const inventory = await Inventory.find().sort({ createdAt: -1 }).lean();
+    io.emit('inventory:updated', inventory);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 app.post('/api/tasks', async (req, res) => {
@@ -1142,9 +1242,26 @@ app.patch('/api/settings', async (req, res) => {
 
 let lastBroadcastOpen = null;
 
+async function ensureSparseCustomerIndexes() {
+  try {
+    const indexes = await Customer.collection.indexes();
+    const phoneIdx = indexes.find((idx) => idx.name === 'phone_1');
+    if (phoneIdx && !phoneIdx.sparse) {
+      await Customer.collection.dropIndex('phone_1');
+      await Customer.collection.createIndex({ phone: 1 }, { unique: true, sparse: true });
+      console.log('Migrated customers.phone_1 index to sparse unique');
+    }
+    // Clean any legacy phone: null fields so sparse index skips them
+    await Customer.collection.updateMany({ phone: null }, { $unset: { phone: '' } });
+  } catch (err) {
+    console.warn('Index check skipped:', err.message);
+  }
+}
+
 async function start() {
   await mongoose.connect(MONGODB_URI);
   console.log('Connected to MongoDB');
+  await ensureSparseCustomerIndexes();
   if (process.env.SEED_DEMO_DATA === 'true') {
     await seedIfEmpty();
   }
