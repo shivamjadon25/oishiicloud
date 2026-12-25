@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import cors from 'cors';
 import mongoose from 'mongoose';
 import { Server } from 'socket.io';
@@ -12,6 +13,7 @@ import {
   Inventory,
   KitchenSettings,
   Order,
+  OtpCode,
   PrepTask,
 } from './models/Schemas.js';
 import { seedIfEmpty } from './seed.js';
@@ -19,6 +21,13 @@ import { seedIfEmpty } from './seed.js';
 const PORT = process.env.PORT || 5000;
 const MONGODB_URI = process.env.MONGODB_URI;
 const KITCHEN_TIMEZONE = process.env.KITCHEN_TIMEZONE || 'Asia/Kolkata';
+const AUTH_SECRET =
+  process.env.AUTH_SECRET ||
+  crypto.createHash('sha256').update(MONGODB_URI || 'oishii-dev').digest('hex');
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RESEND_MS = 30 * 1000; // 30 seconds
+const OTP_MAX_ATTEMPTS = 5;
 const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
   ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
   : '*';
@@ -26,6 +35,234 @@ const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
 if (!MONGODB_URI) {
   console.error('Missing MONGODB_URI in environment variables.');
   process.exit(1);
+}
+
+function normalizePhone(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const stripped = raw.replace(/[\s\-()]/g, '');
+  if (/^\d{10}$/.test(stripped)) return `+91${stripped}`;
+  if (/^91\d{10}$/.test(stripped)) return `+${stripped}`;
+  if (/^\+\d{10,15}$/.test(stripped)) return stripped;
+  return '';
+}
+
+function phoneVariants(normalized) {
+  const variants = new Set([normalized]);
+  if (normalized.startsWith('+91') && normalized.length === 13) {
+    variants.add(normalized.slice(3));
+    variants.add(normalized.slice(1));
+  }
+  return [...variants];
+}
+
+function hashOtp(phone, code) {
+  return crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(`${phone}:${code}`)
+    .digest('hex');
+}
+
+function createSessionToken(identity) {
+  const normalized =
+    typeof identity === 'string'
+      ? { phone: identity, sub: identity }
+      : {
+          sub: String(identity.customerId || identity.phone || identity.email || ''),
+          customerId: identity.customerId ? String(identity.customerId) : undefined,
+          phone: identity.phone || undefined,
+          email: identity.email || undefined,
+        };
+  const payload = Buffer.from(
+    JSON.stringify({ ...normalized, exp: Date.now() + SESSION_TTL_MS })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionPayload(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (typeof data?.exp !== 'number' || data.exp < Date.now()) {
+      return null;
+    }
+    if (!data.sub && !data.phone && !data.customerId && !data.email) {
+      return null;
+    }
+    return {
+      sub: data.sub || data.customerId || data.phone || data.email,
+      customerId: data.customerId || null,
+      phone: data.phone || null,
+      email: data.email || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getBearerToken(req) {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) return header.slice(7).trim();
+  return '';
+}
+
+function requireAuth(req, res, next) {
+  const session = verifySessionPayload(getBearerToken(req));
+  if (!session) {
+    return res.status(401).json({ error: 'Please sign in to continue.' });
+  }
+  req.auth = session;
+  req.authPhone = session.phone;
+  next();
+}
+
+async function findAuthenticatedCustomer(auth, lean = false) {
+  if (!auth) return null;
+  let query = null;
+  if (auth.customerId && mongoose.Types.ObjectId.isValid(auth.customerId)) {
+    query = Customer.findById(auth.customerId);
+  } else if (auth.email) {
+    query = Customer.findOne({ email: auth.email.toLowerCase() });
+  } else if (auth.phone) {
+    query = Customer.findOne({ phone: { $in: phoneVariants(auth.phone) } });
+  }
+  if (!query) return null;
+  return lean ? query.lean() : query;
+}
+
+function syncLegacyAddressFields(customer) {
+  const addresses = Array.isArray(customer.addresses) ? customer.addresses : [];
+  const primary = addresses.find((a) => a.isDefault) || addresses[0];
+  if (primary) {
+    customer.address = primary.address;
+    customer.landmark = primary.landmark || '';
+  }
+}
+
+function sanitizeCustomer(doc) {
+  if (!doc) return null;
+  const addresses = Array.isArray(doc.addresses) ? doc.addresses : [];
+  return {
+    id: doc._id ? String(doc._id) : undefined,
+    phone: doc.phone || '',
+    email: doc.email || '',
+    avatar: doc.avatar || '',
+    deliveryPhone: doc.deliveryPhone || doc.phone || '',
+    name: doc.name || '',
+    address: doc.address || '',
+    landmark: doc.landmark || '',
+    addresses,
+    verified: Boolean(doc.verified),
+    lastLoginAt: doc.lastLoginAt,
+  };
+}
+
+async function sendSmsOtp(phone, code) {
+  const provider = (process.env.SMS_PROVIDER || '').trim().toLowerCase();
+  const message = `Your Oishii Cloud Box verification code is ${code}. Valid for 5 minutes.`;
+
+  if (provider === 'twilio') {
+    const sid = process.env.TWILIO_ACCOUNT_SID;
+    const token = process.env.TWILIO_AUTH_TOKEN;
+    const from = process.env.TWILIO_FROM_NUMBER;
+    if (!sid || !token || !from) {
+      throw new Error('Twilio SMS credentials are missing in server environment.');
+    }
+    const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+    const body = new URLSearchParams({ To: phone, From: from, Body: message });
+    const resp = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body,
+      }
+    );
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Twilio SMS failed: ${errText}`);
+    }
+    return { sent: true, devMode: false };
+  }
+
+  if (provider === 'msg91') {
+    const authKey = process.env.MSG91_AUTH_KEY;
+    const templateId = process.env.MSG91_TEMPLATE_ID;
+    if (!authKey || !templateId) {
+      throw new Error('MSG91 SMS credentials are missing in server environment.');
+    }
+    const mobile = phone.replace(/^\+/, '');
+    const resp = await fetch('https://control.msg91.com/api/v5/otp', {
+      method: 'POST',
+      headers: {
+        authkey: authKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        template_id: templateId,
+        mobile,
+        otp: code,
+      }),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`MSG91 SMS failed: ${errText}`);
+    }
+    return { sent: true, devMode: false };
+  }
+
+  if (provider === 'fast2sms') {
+    const apiKey = process.env.FAST2SMS_API_KEY;
+    if (!apiKey) {
+      throw new Error('Fast2SMS API key is missing in server environment.');
+    }
+    const digits10 = phone.replace(/^\+91/, '');
+    const resp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+      method: 'POST',
+      headers: {
+        authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        route: 'otp',
+        variables_values: code,
+        numbers: digits10,
+      }),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Fast2SMS failed: ${errText}`);
+    }
+    return { sent: true, devMode: false };
+  }
+
+  if (process.env.ALLOW_DEV_OTP === 'true') {
+    console.log(`[DEV OTP] Verification code for ${phone}: ${code}`);
+    return { sent: true, devMode: true };
+  }
+
+  const err = new Error(
+    'SMS OTP service is not configured on the server. Set SMS_PROVIDER (twilio, msg91, or fast2sms) and provider credentials in .env.'
+  );
+  err.statusCode = 503;
+  throw err;
 }
 
 function sanitizeDishForPublic(dish) {
@@ -136,7 +373,33 @@ io.on('connection', (socket) => {
       socket.leave(`order:${orderId.trim()}`);
     }
   });
+  socket.on('join:customer', (token) => {
+    const session = verifySessionPayload(token);
+    if (!session) return;
+    if (session.customerId) socket.join(`customer:id:${session.customerId}`);
+    if (session.phone) socket.join(`customer:${session.phone}`);
+  });
+  socket.on('leave:customer', (token) => {
+    const session = verifySessionPayload(token);
+    if (!session) return;
+    if (session.customerId) socket.leave(`customer:id:${session.customerId}`);
+    if (session.phone) socket.leave(`customer:${session.phone}`);
+  });
 });
+
+function emitOrderRooms(order) {
+  const pub = sanitizeOrderForPublic(order);
+  io.to(`order:${order.id}`).emit('order:updated', pub);
+  if (order.accountId) {
+    io.to(`customer:id:${order.accountId}`).emit('customer:order:updated', pub);
+  }
+  const targets = new Set();
+  if (order.accountPhone) targets.add(normalizePhone(order.accountPhone) || order.accountPhone);
+  if (order.customerPhone) targets.add(normalizePhone(order.customerPhone) || order.customerPhone);
+  for (const phone of targets) {
+    io.to(`customer:${phone}`).emit('customer:order:updated', pub);
+  }
+}
 
 app.use(cors({ origin: ALLOWED_ORIGINS }));
 app.use(express.json({ limit: '10mb' }));
@@ -160,6 +423,384 @@ app.get('/api/bootstrap', async (_req, res) => {
         PrepTask.find().lean(),
       ]);
     res.json({ dishes, orders, settings, earnings, expenses, inventory, tasks });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- Google Sign-In (100% Free) ----------------
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    const credential = String(req.body?.credential || '').trim();
+    if (!credential) {
+      return res.status(400).json({ error: 'Missing Google sign-in credential.' });
+    }
+
+    const verifyResp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
+    );
+    const info = await verifyResp.json().catch(() => ({}));
+    if (!verifyResp.ok || !info?.sub || !info?.email) {
+      return res.status(401).json({ error: 'Invalid or expired Google sign-in token.' });
+    }
+
+    const expectedClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+    if (expectedClientId && info.aud !== expectedClientId) {
+      return res.status(401).json({ error: 'Google token audience mismatch.' });
+    }
+    if (info.email_verified !== 'true' && info.email_verified !== true) {
+      return res.status(401).json({ error: 'Google email is not verified.' });
+    }
+
+    const email = String(info.email).toLowerCase();
+    let customer = await Customer.findOne({
+      $or: [{ googleSub: info.sub }, { email }],
+    });
+
+    if (!customer) {
+      customer = new Customer({
+        googleSub: info.sub,
+        email,
+        name: info.name || email.split('@')[0],
+        avatar: info.picture || '',
+        deliveryPhone: '',
+        address: '',
+        landmark: '',
+        addresses: [],
+        verified: true,
+        lastLoginAt: new Date(),
+      });
+    } else {
+      customer.googleSub = info.sub;
+      customer.email = email;
+      if (!customer.name?.trim() && info.name) customer.name = info.name;
+      if (info.picture) customer.avatar = info.picture;
+      customer.verified = true;
+      customer.lastLoginAt = new Date();
+    }
+
+    await customer.save();
+    const needsProfile =
+      !customer.name?.trim() || !(customer.deliveryPhone || customer.phone)?.trim();
+
+    const token = createSessionToken({
+      customerId: customer._id,
+      email: customer.email,
+      phone: customer.phone || customer.deliveryPhone || undefined,
+    });
+
+    res.json({
+      token,
+      customer: sanitizeCustomer(customer.toObject()),
+      isNewUser: needsProfile,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Google sign-in failed.' });
+  }
+});
+
+// ---------------- Phone SMS OTP Auth & Account ----------------
+app.post('/api/auth/request-otp', async (req, res) => {
+  try {
+    const phone = normalizePhone(req.body?.phone);
+    if (!phone) {
+      return res
+        .status(400)
+        .json({ error: 'Please enter a valid 10-digit mobile number (or E.164 format).' });
+    }
+
+    const existing = await OtpCode.findOne({ phone }).lean();
+    if (existing && existing.resendAfter && new Date(existing.resendAfter).getTime() > Date.now()) {
+      const waitSecs = Math.ceil(
+        (new Date(existing.resendAfter).getTime() - Date.now()) / 1000
+      );
+      return res
+        .status(429)
+        .json({ error: `Please wait ${waitSecs}s before requesting another OTP.` });
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const delivery = await sendSmsOtp(phone, code);
+
+    await OtpCode.findOneAndUpdate(
+      { phone },
+      {
+        phone,
+        codeHash: hashOtp(phone, code),
+        attempts: 0,
+        resendAfter: new Date(Date.now() + OTP_RESEND_MS),
+        expiresAt: new Date(Date.now() + OTP_TTL_MS),
+      },
+      { upsert: true, new: true }
+    );
+
+    res.json({
+      ok: true,
+      phone,
+      resendInSeconds: Math.round(OTP_RESEND_MS / 1000),
+      devMode: delivery.devMode,
+    });
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/verify-otp', async (req, res) => {
+  try {
+    const phone = normalizePhone(req.body?.phone);
+    const code = String(req.body?.code || '').trim();
+    if (!phone || !/^\d{6}$/.test(code)) {
+      return res.status(400).json({ error: 'Enter a valid phone number and 6-digit OTP.' });
+    }
+
+    const record = await OtpCode.findOne({ phone });
+    if (!record || new Date(record.expiresAt).getTime() < Date.now()) {
+      return res.status(400).json({ error: 'OTP expired. Please request a new code.' });
+    }
+    if (record.attempts >= OTP_MAX_ATTEMPTS) {
+      await OtpCode.deleteOne({ phone });
+      return res
+        .status(429)
+        .json({ error: 'Too many invalid attempts. Please request a new OTP.' });
+    }
+
+    const candidateHash = Buffer.from(hashOtp(phone, code));
+    const storedHash = Buffer.from(record.codeHash);
+    const match =
+      candidateHash.length === storedHash.length &&
+      crypto.timingSafeEqual(candidateHash, storedHash);
+
+    if (!match) {
+      record.attempts += 1;
+      await record.save();
+      const remaining = OTP_MAX_ATTEMPTS - record.attempts;
+      return res.status(400).json({
+        error:
+          remaining > 0
+            ? `Incorrect OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} left.`
+            : 'Incorrect OTP. Please request a new code.',
+      });
+    }
+
+    await OtpCode.deleteOne({ phone });
+
+    // Find existing customer by normalized or legacy 10-digit phone
+    const variants = phoneVariants(phone);
+    let customer = await Customer.findOne({ phone: { $in: variants } });
+    const isNewUser = !customer || !customer.name?.trim();
+
+    if (!customer) {
+      customer = new Customer({
+        phone,
+        deliveryPhone: phone,
+        name: '',
+        address: '',
+        landmark: '',
+        addresses: [],
+        verified: true,
+        lastLoginAt: new Date(),
+      });
+    } else {
+      customer.verified = true;
+      customer.lastLoginAt = new Date();
+      if (!customer.deliveryPhone) customer.deliveryPhone = phone;
+      if (
+        (!customer.addresses || customer.addresses.length === 0) &&
+        customer.address?.trim()
+      ) {
+        customer.addresses = [
+          {
+            id: `addr-${Date.now()}`,
+            label: 'Home',
+            address: customer.address.trim(),
+            landmark: customer.landmark || '',
+            deliveryPhone: customer.deliveryPhone || customer.phone,
+            isDefault: true,
+          },
+        ];
+      }
+    }
+
+    await customer.save();
+    const token = createSessionToken(customer.phone);
+    res.json({
+      token,
+      customer: sanitizeCustomer(customer.toObject()),
+      isNewUser,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/me', requireAuth, async (req, res) => {
+  try {
+    const customer = await findAuthenticatedCustomer(req.auth, true);
+    if (!customer) return res.status(404).json({ error: 'Account not found.' });
+    res.json({ customer: sanitizeCustomer(customer) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/me', requireAuth, async (req, res) => {
+  try {
+    const customer = await findAuthenticatedCustomer(req.auth, false);
+    if (!customer) return res.status(404).json({ error: 'Account not found.' });
+
+    if (typeof req.body.name === 'string') {
+      const cleanName = req.body.name.trim();
+      if (!cleanName) return res.status(400).json({ error: 'Name cannot be empty.' });
+      customer.name = cleanName;
+    }
+    if (typeof req.body.deliveryPhone === 'string') {
+      const cleanDelivery = req.body.deliveryPhone.trim()
+        ? normalizePhone(req.body.deliveryPhone)
+        : '';
+      if (!cleanDelivery) {
+        return res.status(400).json({ error: 'Enter a valid 10-digit delivery phone number.' });
+      }
+      customer.deliveryPhone = cleanDelivery;
+    }
+
+    await customer.save();
+    res.json({ customer: sanitizeCustomer(customer.toObject()) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/me/addresses', requireAuth, async (req, res) => {
+  try {
+    const customer = await findAuthenticatedCustomer(req.auth, false);
+    if (!customer) return res.status(404).json({ error: 'Account not found.' });
+
+    const address = String(req.body.address || '').trim();
+    if (!address) return res.status(400).json({ error: 'Address is required.' });
+
+    const deliveryPhoneRaw = String(req.body.deliveryPhone || '').trim();
+    const deliveryPhone = deliveryPhoneRaw
+      ? normalizePhone(deliveryPhoneRaw)
+      : customer.deliveryPhone || customer.phone || '';
+    if (deliveryPhoneRaw && !deliveryPhone) {
+      return res.status(400).json({ error: 'Enter a valid delivery phone number.' });
+    }
+
+    const isFirst = !customer.addresses || customer.addresses.length === 0;
+    const makeDefault = Boolean(req.body.isDefault) || isFirst;
+
+    if (makeDefault) {
+      customer.addresses.forEach((a) => {
+        a.isDefault = false;
+      });
+    }
+
+    const newAddress = {
+      id: `addr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      label: String(req.body.label || 'Home').trim() || 'Home',
+      address,
+      landmark: String(req.body.landmark || '').trim(),
+      deliveryPhone,
+      isDefault: makeDefault,
+    };
+
+    customer.addresses.push(newAddress);
+    syncLegacyAddressFields(customer);
+    await customer.save();
+    res.status(201).json({
+      address: newAddress,
+      customer: sanitizeCustomer(customer.toObject()),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/me/addresses/:addressId', requireAuth, async (req, res) => {
+  try {
+    const customer = await findAuthenticatedCustomer(req.auth, false);
+    if (!customer) return res.status(404).json({ error: 'Account not found.' });
+
+    const target = customer.addresses.find((a) => a.id === req.params.addressId);
+    if (!target) return res.status(404).json({ error: 'Address not found.' });
+
+    if (typeof req.body.label === 'string' && req.body.label.trim()) {
+      target.label = req.body.label.trim();
+    }
+    if (typeof req.body.address === 'string') {
+      if (!req.body.address.trim()) {
+        return res.status(400).json({ error: 'Address cannot be empty.' });
+      }
+      target.address = req.body.address.trim();
+    }
+    if (typeof req.body.landmark === 'string') {
+      target.landmark = req.body.landmark.trim();
+    }
+    if (typeof req.body.deliveryPhone === 'string') {
+      const raw = req.body.deliveryPhone.trim();
+      const normalized = raw
+        ? normalizePhone(raw)
+        : customer.deliveryPhone || customer.phone || '';
+      if (raw && !normalized) {
+        return res.status(400).json({ error: 'Enter a valid delivery phone number.' });
+      }
+      target.deliveryPhone = normalized;
+    }
+    if (req.body.isDefault === true) {
+      customer.addresses.forEach((a) => {
+        a.isDefault = a.id === target.id;
+      });
+    }
+
+    syncLegacyAddressFields(customer);
+    await customer.save();
+    res.json({ customer: sanitizeCustomer(customer.toObject()) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/me/addresses/:addressId', requireAuth, async (req, res) => {
+  try {
+    const customer = await findAuthenticatedCustomer(req.auth, false);
+    if (!customer) return res.status(404).json({ error: 'Account not found.' });
+
+    const beforeLen = customer.addresses.length;
+    const removed = customer.addresses.find((a) => a.id === req.params.addressId);
+    customer.addresses = customer.addresses.filter((a) => a.id !== req.params.addressId);
+    if (customer.addresses.length === beforeLen) {
+      return res.status(404).json({ error: 'Address not found.' });
+    }
+    if (removed?.isDefault && customer.addresses.length > 0) {
+      customer.addresses[0].isDefault = true;
+    }
+
+    syncLegacyAddressFields(customer);
+    await customer.save();
+    res.json({ customer: sanitizeCustomer(customer.toObject()) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/me/orders', requireAuth, async (req, res) => {
+  try {
+    const orClauses = [];
+    if (req.auth.customerId) {
+      orClauses.push({ accountId: String(req.auth.customerId) });
+    }
+    if (req.auth.phone) {
+      const variants = phoneVariants(req.auth.phone);
+      orClauses.push({ accountPhone: { $in: variants } });
+      orClauses.push({ customerPhone: { $in: variants } });
+    }
+    if (orClauses.length === 0) return res.json([]);
+
+    const orders = await Order.find({ $or: orClauses })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+    res.json(orders.map(sanitizeOrderForPublic));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -327,10 +968,13 @@ app.post('/api/orders', async (req, res) => {
       fulfillment === 'pickup' ? 0 : Math.max(0, Number(requestedDeliveryFee) || 0);
     const total = subtotal + deliveryFee;
 
+    const session = verifySessionPayload(getBearerToken(req));
     const order = await Order.create({
       id: req.body.id || `OISH-${Math.floor(1000 + Math.random() * 9000)}`,
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
+      ...(session?.customerId ? { accountId: String(session.customerId) } : {}),
+      ...(session?.phone ? { accountPhone: session.phone } : {}),
       deliveryAddress: deliveryAddress.trim(),
       ...(customerCoords ? { customerCoords } : {}),
       ...(distanceKm !== undefined ? { distanceKm } : {}),
@@ -345,7 +989,7 @@ app.post('/api/orders', async (req, res) => {
 
     const orders = await Order.find().sort({ createdAt: -1 }).limit(100).lean();
     io.emit('orders:updated', orders);
-    io.to(`order:${order.id}`).emit('order:updated', sanitizeOrderForPublic(order));
+    emitOrderRooms(order);
     res.status(201).json(sanitizeOrderForPublic(order));
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -385,7 +1029,7 @@ app.patch('/api/orders/:id', async (req, res) => {
 
     const orders = await Order.find().sort({ createdAt: -1 }).limit(100).lean();
     io.emit('orders:updated', orders);
-    io.to(`order:${updated.id}`).emit('order:updated', sanitizeOrderForPublic(updated));
+    emitOrderRooms(updated);
     res.json(updated);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -474,13 +1118,31 @@ app.patch('/api/settings', async (req, res) => {
   }
 });
 
+let lastBroadcastOpen = null;
+
 async function start() {
   await mongoose.connect(MONGODB_URI);
   console.log('Connected to MongoDB');
-  await seedIfEmpty();
+  if (process.env.SEED_DEMO_DATA === 'true') {
+    await seedIfEmpty();
+  }
   server.listen(PORT, () => {
     console.log(`Oishii Cloud Box API running on port ${PORT}`);
   });
+
+  // Automatically broadcast open/closed transitions caused by operating hours
+  setInterval(async () => {
+    try {
+      const settings = await KitchenSettings.findOne({ key: 'default' }).lean();
+      const pub = formatPublicSettings(settings);
+      if (lastBroadcastOpen !== null && lastBroadcastOpen !== pub.isOpenNow) {
+        io.emit('settings:public:updated', pub);
+      }
+      lastBroadcastOpen = pub.isOpenNow;
+    } catch {
+      // ignore transient errors
+    }
+  }, 30000);
 }
 
 start().catch((err) => {

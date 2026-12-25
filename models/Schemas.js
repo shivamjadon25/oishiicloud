@@ -59,6 +59,8 @@ const OrderSchema = new mongoose.Schema(
     id: { type: String, required: true, unique: true },
     customerName: { type: String, required: true },
     customerPhone: { type: String, required: true, index: true },
+    accountId: { type: String, index: true },
+    accountPhone: { type: String, index: true },
     deliveryAddress: { type: String, required: true },
     customerCoords: { type: CoordsSchema },
     distanceKm: { type: Number },
@@ -79,14 +81,45 @@ const OrderSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+const AddressSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true },
+    label: { type: String, default: 'Home' },
+    address: { type: String, required: true },
+    landmark: { type: String, default: '' },
+    deliveryPhone: { type: String, default: '' },
+    isDefault: { type: Boolean, default: false },
+    coords: { type: CoordsSchema },
+  },
+  { _id: false }
+);
+
 const CustomerSchema = new mongoose.Schema(
   {
-    phone: { type: String, required: true, unique: true },
-    name: { type: String, required: true },
-    address: { type: String, required: true },
-    landmark: { type: String },
+    phone: { type: String, unique: true, sparse: true },
+    email: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
+    googleSub: { type: String, unique: true, sparse: true },
+    avatar: { type: String, default: '' },
+    deliveryPhone: { type: String, default: '' },
+    name: { type: String, default: '' },
+    address: { type: String, default: '' },
+    landmark: { type: String, default: '' },
+    addresses: { type: [AddressSchema], default: [] },
     coords: { type: CoordsSchema },
     distanceKm: { type: Number },
+    verified: { type: Boolean, default: false },
+    lastLoginAt: { type: Date },
+  },
+  { timestamps: true }
+);
+
+const OtpCodeSchema = new mongoose.Schema(
+  {
+    phone: { type: String, required: true, unique: true, index: true },
+    codeHash: { type: String, required: true },
+    attempts: { type: Number, default: 0 },
+    resendAfter: { type: Date, required: true },
+    expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } },
   },
   { timestamps: true }
 );
@@ -168,6 +201,7 @@ const KitchenSettingsSchema = new mongoose.Schema(
 export const Dish = mongoose.model('Dish', DishSchema);
 export const Order = mongoose.model('Order', OrderSchema);
 export const Customer = mongoose.model('Customer', CustomerSchema);
+export const OtpCode = mongoose.model('OtpCode', OtpCodeSchema);
 export const Earning = mongoose.model('Earning', EarningSchema);
 export const Expense = mongoose.model('Expense', ExpenseSchema);
 export const Inventory = mongoose.model('Inventory', InventorySchema);
