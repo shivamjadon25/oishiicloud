@@ -28,9 +28,13 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const OTP_RESEND_MS = 30 * 1000; // 30 seconds
 const OTP_MAX_ATTEMPTS = 5;
-const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
-  : '*';
+const rawOrigins = (process.env.ALLOWED_ORIGINS || '').trim();
+const parsedOrigins = rawOrigins
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+const ALLOWED_ORIGINS =
+  !rawOrigins || parsedOrigins.includes('*') ? '*' : parsedOrigins;
 
 if (!MONGODB_URI) {
   console.error('Missing MONGODB_URI in environment variables.');
