@@ -132,6 +132,14 @@ const EarningSchema = new mongoose.Schema(
     channel: { type: String, required: true },
     ordersCount: { type: Number, default: 1 },
     amount: { type: Number, required: true },
+    notes: { type: String },
+    sourceType: {
+      type: String,
+      enum: ['manual', 'order', 'inventory', 'loan', 'loan_interest'],
+      default: 'manual',
+    },
+    loanPartyId: { type: String, index: true },
+    loanTxId: { type: String, index: true },
   },
   { timestamps: true }
 );
@@ -144,6 +152,42 @@ const ExpenseSchema = new mongoose.Schema(
     category: { type: String, required: true },
     amount: { type: Number, required: true },
     notes: { type: String },
+    sourceType: {
+      type: String,
+      enum: ['manual', 'order', 'inventory', 'loan', 'loan_interest'],
+      default: 'manual',
+    },
+    loanPartyId: { type: String, index: true },
+    loanTxId: { type: String, index: true },
+  },
+  { timestamps: true }
+);
+
+const LoanPartySchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    name: { type: String, required: true, trim: true },
+    phone: { type: String, default: '', trim: true },
+    type: { type: String, enum: ['borrowed', 'lent'], default: 'borrowed' },
+    dueDate: { type: String, default: '' },
+    notes: { type: String, default: '' },
+  },
+  { timestamps: true }
+);
+
+const LoanTransactionSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    partyId: { type: String, required: true, index: true },
+    direction: { type: String, enum: ['in', 'out'], required: true },
+    amount: { type: Number, required: true },
+    date: { type: String, required: true },
+    title: { type: String, default: '' },
+    notes: { type: String, default: '' },
+    isInterest: { type: Boolean, default: false },
+    syncToCashbook: { type: Boolean, default: true },
+    linkedEarningId: { type: String, default: '' },
+    linkedExpenseId: { type: String, default: '' },
   },
   { timestamps: true }
 );
@@ -204,6 +248,8 @@ export const Customer = mongoose.model('Customer', CustomerSchema);
 export const OtpCode = mongoose.model('OtpCode', OtpCodeSchema);
 export const Earning = mongoose.model('Earning', EarningSchema);
 export const Expense = mongoose.model('Expense', ExpenseSchema);
+export const LoanParty = mongoose.model('LoanParty', LoanPartySchema);
+export const LoanTransaction = mongoose.model('LoanTransaction', LoanTransactionSchema);
 export const Inventory = mongoose.model('Inventory', InventorySchema);
 export const PrepTask = mongoose.model('PrepTask', PrepTaskSchema);
 export const KitchenSettings = mongoose.model('KitchenSettings', KitchenSettingsSchema);

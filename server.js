@@ -12,6 +12,8 @@ import {
   Expense,
   Inventory,
   KitchenSettings,
+  LoanParty,
+  LoanTransaction,
   Order,
   OtpCode,
   PrepTask,
@@ -408,25 +410,52 @@ function emitOrderRooms(order) {
 app.use(cors({ origin: ALLOWED_ORIGINS }));
 app.use(express.json({ limit: '10mb' }));
 
-// Health check for Render
+// Health check for Render & external uptime monitors
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, service: 'oishii-cloudbox-api' });
+  res.json({
+    ok: true,
+    service: 'oishii-cloudbox-api',
+    db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+    uptimeSec: Math.floor(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Single bootstrap endpoint for fast mobile startup
 app.get('/api/bootstrap', async (_req, res) => {
   try {
-    const [dishes, orders, settings, earnings, expenses, inventory, tasks] =
-      await Promise.all([
-        Dish.find().sort({ createdAt: -1 }).lean(),
-        Order.find().sort({ createdAt: -1 }).limit(100).lean(),
-        KitchenSettings.findOne({ key: 'default' }).lean(),
-        Earning.find().sort({ createdAt: -1 }).limit(100).lean(),
-        Expense.find().sort({ createdAt: -1 }).limit(100).lean(),
-        Inventory.find().lean(),
-        PrepTask.find().lean(),
-      ]);
-    res.json({ dishes, orders, settings, earnings, expenses, inventory, tasks });
+    const [
+      dishes,
+      orders,
+      settings,
+      earnings,
+      expenses,
+      inventory,
+      tasks,
+      loanParties,
+      loanTransactions,
+    ] = await Promise.all([
+      Dish.find().sort({ createdAt: -1 }).lean(),
+      Order.find().sort({ createdAt: -1 }).limit(100).lean(),
+      KitchenSettings.findOne({ key: 'default' }).lean(),
+      Earning.find().sort({ createdAt: -1 }).limit(200).lean(),
+      Expense.find().sort({ createdAt: -1 }).limit(200).lean(),
+      Inventory.find().lean(),
+      PrepTask.find().lean(),
+      LoanParty.find().sort({ createdAt: -1 }).lean(),
+      LoanTransaction.find().sort({ createdAt: -1 }).limit(500).lean(),
+    ]);
+    res.json({
+      dishes,
+      orders,
+      settings,
+      earnings,
+      expenses,
+      inventory,
+      tasks,
+      loanParties,
+      loanTransactions,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1071,8 +1100,23 @@ app.post('/api/earnings', async (req, res) => {
 });
 
 app.delete('/api/earnings/:id', async (req, res) => {
+  const existing = await Earning.findOne({ id: req.params.id }).lean();
   await Earning.deleteOne({ id: req.params.id });
-  const earnings = await Earning.find().sort({ createdAt: -1 }).limit(100).lean();
+  if (existing?.loanTxId) {
+    await LoanTransaction.updateOne(
+      { id: existing.loanTxId },
+      { $set: { linkedEarningId: '', syncToCashbook: false } }
+    );
+    const loanTransactions = await LoanTransaction.find()
+      .sort({ createdAt: -1 })
+      .limit(500)
+      .lean();
+    io.emit('loans:updated', {
+      parties: await LoanParty.find().sort({ createdAt: -1 }).lean(),
+      transactions: loanTransactions,
+    });
+  }
+  const earnings = await Earning.find().sort({ createdAt: -1 }).limit(200).lean();
   io.emit('earnings:updated', earnings);
   res.json({ ok: true });
 });
@@ -1080,7 +1124,7 @@ app.delete('/api/earnings/:id', async (req, res) => {
 app.post('/api/expenses', async (req, res) => {
   try {
     const doc = await Expense.create({ ...req.body, id: `exp-${Date.now()}` });
-    const expenses = await Expense.find().sort({ createdAt: -1 }).limit(100).lean();
+    const expenses = await Expense.find().sort({ createdAt: -1 }).limit(200).lean();
     io.emit('expenses:updated', expenses);
     res.status(201).json(doc);
   } catch (err) {
@@ -1089,10 +1133,259 @@ app.post('/api/expenses', async (req, res) => {
 });
 
 app.delete('/api/expenses/:id', async (req, res) => {
+  const existing = await Expense.findOne({ id: req.params.id }).lean();
   await Expense.deleteOne({ id: req.params.id });
-  const expenses = await Expense.find().sort({ createdAt: -1 }).limit(100).lean();
+  if (existing?.loanTxId) {
+    await LoanTransaction.updateOne(
+      { id: existing.loanTxId },
+      { $set: { linkedExpenseId: '', syncToCashbook: false } }
+    );
+    const loanTransactions = await LoanTransaction.find()
+      .sort({ createdAt: -1 })
+      .limit(500)
+      .lean();
+    io.emit('loans:updated', {
+      parties: await LoanParty.find().sort({ createdAt: -1 }).lean(),
+      transactions: loanTransactions,
+    });
+  }
+  const expenses = await Expense.find().sort({ createdAt: -1 }).limit(200).lean();
   io.emit('expenses:updated', expenses);
   res.json({ ok: true });
+});
+
+// ---------------- Khatabook Loans (Khata) ----------------
+async function broadcastLoans() {
+  const [parties, transactions] = await Promise.all([
+    LoanParty.find().sort({ createdAt: -1 }).lean(),
+    LoanTransaction.find().sort({ createdAt: -1 }).limit(500).lean(),
+  ]);
+  io.emit('loans:updated', { parties, transactions });
+  return { parties, transactions };
+}
+
+app.get('/api/loans', async (_req, res) => {
+  try {
+    const [parties, transactions] = await Promise.all([
+      LoanParty.find().sort({ createdAt: -1 }).lean(),
+      LoanTransaction.find().sort({ createdAt: -1 }).limit(500).lean(),
+    ]);
+    res.json({ parties, transactions });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/loans/parties', async (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Party name is required.' });
+    const type = req.body?.type === 'lent' ? 'lent' : 'borrowed';
+    const doc = await LoanParty.create({
+      id: `lp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      name,
+      phone: String(req.body?.phone || '').trim(),
+      type,
+      dueDate: String(req.body?.dueDate || '').trim(),
+      notes: String(req.body?.notes || '').trim(),
+    });
+    await broadcastLoans();
+    res.status(201).json(doc);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/loans/parties/:id', async (req, res) => {
+  try {
+    const updates = {};
+    if (req.body?.name !== undefined) updates.name = String(req.body.name).trim();
+    if (req.body?.phone !== undefined) updates.phone = String(req.body.phone).trim();
+    if (req.body?.type === 'borrowed' || req.body?.type === 'lent') {
+      updates.type = req.body.type;
+    }
+    if (req.body?.dueDate !== undefined) updates.dueDate = String(req.body.dueDate).trim();
+    if (req.body?.notes !== undefined) updates.notes = String(req.body.notes).trim();
+
+    const doc = await LoanParty.findOneAndUpdate(
+      { id: req.params.id },
+      { $set: updates },
+      { new: true }
+    ).lean();
+    if (!doc) return res.status(404).json({ error: 'Loan party not found.' });
+    await broadcastLoans();
+    res.json(doc);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/loans/parties/:id', async (req, res) => {
+  try {
+    const partyId = req.params.id;
+    const txs = await LoanTransaction.find({ partyId }).lean();
+    const earningIds = txs.map((t) => t.linkedEarningId).filter(Boolean);
+    const expenseIds = txs.map((t) => t.linkedExpenseId).filter(Boolean);
+
+    await Promise.all([
+      LoanParty.deleteOne({ id: partyId }),
+      LoanTransaction.deleteMany({ partyId }),
+      earningIds.length ? Earning.deleteMany({ id: { $in: earningIds } }) : Promise.resolve(),
+      expenseIds.length ? Expense.deleteMany({ id: { $in: expenseIds } }) : Promise.resolve(),
+    ]);
+
+    const [, earnings, expenses] = await Promise.all([
+      broadcastLoans(),
+      Earning.find().sort({ createdAt: -1 }).limit(200).lean(),
+      Expense.find().sort({ createdAt: -1 }).limit(200).lean(),
+    ]);
+    io.emit('earnings:updated', earnings);
+    io.emit('expenses:updated', expenses);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/loans/transactions', async (req, res) => {
+  try {
+    const partyId = String(req.body?.partyId || '').trim();
+    const direction = req.body?.direction === 'out' ? 'out' : 'in';
+    const amount = Number(req.body?.amount);
+    const date =
+      String(req.body?.date || '').trim() || new Date().toISOString().slice(0, 10);
+    const notes = String(req.body?.notes || '').trim();
+    const isInterest = Boolean(req.body?.isInterest);
+    const syncToCashbook = req.body?.syncToCashbook !== false;
+
+    if (!partyId) return res.status(400).json({ error: 'Loan party is required.' });
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ error: 'Amount must be greater than 0.' });
+    }
+
+    const party = await LoanParty.findOne({ id: partyId }).lean();
+    if (!party) return res.status(404).json({ error: 'Loan party not found.' });
+
+    const defaultTitle = isInterest
+      ? direction === 'in'
+        ? `Interest received · ${party.name}`
+        : `Interest paid · ${party.name}`
+      : direction === 'in'
+      ? party.type === 'borrowed'
+        ? `Loan taken · ${party.name}`
+        : `Loan collected · ${party.name}`
+      : party.type === 'borrowed'
+      ? `Loan repaid · ${party.name}`
+      : `Loan given · ${party.name}`;
+
+    const title = String(req.body?.title || '').trim() || defaultTitle;
+    const txId = `ltx-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
+    let linkedEarningId = '';
+    let linkedExpenseId = '';
+
+    if (syncToCashbook) {
+      if (direction === 'in') {
+        linkedEarningId = `earn-${txId}`;
+        await Earning.create({
+          id: linkedEarningId,
+          date,
+          title,
+          channel: isInterest
+            ? 'Interest Received'
+            : party.type === 'borrowed'
+            ? 'Loan Received'
+            : 'Loan Collected',
+          ordersCount: 1,
+          amount,
+          notes,
+          sourceType: isInterest ? 'loan_interest' : 'loan',
+          loanPartyId: partyId,
+          loanTxId: txId,
+        });
+      } else {
+        linkedExpenseId = `exp-${txId}`;
+        await Expense.create({
+          id: linkedExpenseId,
+          date,
+          title,
+          category: isInterest
+            ? 'Loan Interest'
+            : party.type === 'borrowed'
+            ? 'Loan Repayment'
+            : 'Loan Given',
+          amount,
+          notes,
+          sourceType: isInterest ? 'loan_interest' : 'loan',
+          loanPartyId: partyId,
+          loanTxId: txId,
+        });
+      }
+    }
+
+    const doc = await LoanTransaction.create({
+      id: txId,
+      partyId,
+      direction,
+      amount,
+      date,
+      title,
+      notes,
+      isInterest,
+      syncToCashbook,
+      linkedEarningId,
+      linkedExpenseId,
+    });
+
+    const [, earnings, expenses] = await Promise.all([
+      broadcastLoans(),
+      syncToCashbook && direction === 'in'
+        ? Earning.find().sort({ createdAt: -1 }).limit(200).lean()
+        : Promise.resolve(null),
+      syncToCashbook && direction === 'out'
+        ? Expense.find().sort({ createdAt: -1 }).limit(200).lean()
+        : Promise.resolve(null),
+    ]);
+    if (earnings) io.emit('earnings:updated', earnings);
+    if (expenses) io.emit('expenses:updated', expenses);
+
+    res.status(201).json(doc);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/loans/transactions/:id', async (req, res) => {
+  try {
+    const tx = await LoanTransaction.findOne({ id: req.params.id }).lean();
+    if (!tx) return res.status(404).json({ error: 'Transaction not found.' });
+
+    await Promise.all([
+      LoanTransaction.deleteOne({ id: tx.id }),
+      tx.linkedEarningId
+        ? Earning.deleteOne({ id: tx.linkedEarningId })
+        : Promise.resolve(),
+      tx.linkedExpenseId
+        ? Expense.deleteOne({ id: tx.linkedExpenseId })
+        : Promise.resolve(),
+    ]);
+
+    const [, earnings, expenses] = await Promise.all([
+      broadcastLoans(),
+      tx.linkedEarningId
+        ? Earning.find().sort({ createdAt: -1 }).limit(200).lean()
+        : Promise.resolve(null),
+      tx.linkedExpenseId
+        ? Expense.find().sort({ createdAt: -1 }).limit(200).lean()
+        : Promise.resolve(null),
+    ]);
+    if (earnings) io.emit('earnings:updated', earnings);
+    if (expenses) io.emit('expenses:updated', expenses);
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Inventory & Prep Tasks
@@ -1282,6 +1575,31 @@ async function start() {
       // ignore transient errors
     }
   }, 30000);
+
+  // Optional keep-alive ping to reduce Render free-tier sleep
+  // Set KEEP_ALIVE_URL (or rely on Render's RENDER_EXTERNAL_URL). Disable with DISABLE_KEEP_ALIVE=true
+  const keepAliveBase = (
+    process.env.KEEP_ALIVE_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  if (keepAliveBase && process.env.DISABLE_KEEP_ALIVE !== 'true') {
+    const healthUrl = `${keepAliveBase}/health`;
+    const intervalMs = Math.max(
+      60000,
+      Number(process.env.KEEP_ALIVE_INTERVAL_MS) || 10 * 60 * 1000
+    );
+    console.log(`Keep-alive ping enabled: ${healthUrl} every ${Math.round(intervalMs / 60000)}m`);
+    setInterval(async () => {
+      try {
+        await fetch(healthUrl, { method: 'GET' });
+      } catch (err) {
+        console.warn('Keep-alive ping failed:', err.message);
+      }
+    }, intervalMs);
+  }
 }
 
 start().catch((err) => {
