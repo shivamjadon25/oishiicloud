@@ -66,6 +66,12 @@ const OrderSchema = new mongoose.Schema(
     distanceKm: { type: Number },
     fulfillment: { type: String, enum: ['delivery', 'pickup'], default: 'delivery' },
     paymentMethod: { type: String, enum: ['UPI', 'Card', 'COD'], default: 'UPI' },
+    paymentStatus: {
+      type: String,
+      enum: ['pending', 'awaiting_verification', 'paid', 'cod'],
+      default: 'cod',
+    },
+    upiRef: { type: String, default: '', trim: true },
     items: { type: [OrderItemSchema], required: true },
     subtotal: { type: Number, required: true },
     deliveryFee: { type: Number, default: 0 },
@@ -238,6 +244,10 @@ const KitchenSettingsSchema = new mongoose.Schema(
       autoSchedule: { type: Boolean, default: true },
     },
     serviceCities: { type: [ServiceCitySchema], default: [] },
+    deliveryRatePerKm: { type: Number, default: 10 },
+    minDeliveryFee: { type: Number, default: 0 },
+    upiId: { type: String, default: '', trim: true },
+    upiName: { type: String, default: 'Oishii Cloud Box', trim: true },
   },
   { timestamps: true }
 );

@@ -370,14 +370,40 @@ function sanitizeDishForPublic(dish) {
   };
 }
 
+function computeDistanceKm(a, b) {
+  if (
+    !a ||
+    !b ||
+    typeof a.lat !== 'number' ||
+    typeof a.lng !== 'number' ||
+    typeof b.lat !== 'number' ||
+    typeof b.lng !== 'number'
+  ) {
+    return null;
+  }
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLng = Math.sin(dLng / 2);
+  const h =
+    sinLat * sinLat +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
+  return Number((2 * R * Math.asin(Math.sqrt(h))).toFixed(2));
+}
+
 function sanitizeOrderForPublic(order) {
   return {
     id: order.id,
     customerName: order.customerName,
     customerPhone: order.customerPhone,
     deliveryAddress: order.deliveryAddress,
+    distanceKm: order.distanceKm,
     fulfillment: order.fulfillment,
     paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus || (order.paymentMethod === 'UPI' ? 'awaiting_verification' : 'cod'),
+    upiRef: order.upiRef || '',
     items: order.items,
     subtotal: order.subtotal,
     deliveryFee: order.deliveryFee,
@@ -430,11 +456,19 @@ function formatPublicSettings(settings) {
     manualKitchenOpen: true,
     operatingHours: { openTime: '17:00', closeTime: '02:00', autoSchedule: true },
     serviceCities: [],
+    deliveryRatePerKm: 10,
+    minDeliveryFee: 0,
+    upiId: '',
+    upiName: 'Oishii Cloud Box',
   };
   return {
     manualKitchenOpen: Boolean(safe.manualKitchenOpen),
     operatingHours: safe.operatingHours,
     serviceCities: (safe.serviceCities || []).filter((c) => c.active !== false),
+    deliveryRatePerKm: Math.max(0, Number(safe.deliveryRatePerKm ?? 10) || 0),
+    minDeliveryFee: Math.max(0, Number(safe.minDeliveryFee ?? 0) || 0),
+    upiId: String(safe.upiId || '').trim(),
+    upiName: String(safe.upiName || 'Oishii Cloud Box').trim(),
     isOpenNow: computeIsKitchenOpen(safe),
     timezone: KITCHEN_TIMEZONE,
   };
@@ -1181,6 +1215,7 @@ app.post('/api/orders', async (req, res) => {
       items,
       deliveryFee: requestedDeliveryFee = 0,
       paymentMethod = 'COD',
+      upiRef = '',
     } = req.body;
 
     if (!customerName?.trim() || !customerPhone?.trim() || !deliveryAddress?.trim()) {
@@ -1230,9 +1265,31 @@ app.post('/api/orders', async (req, res) => {
       });
     }
 
-    const deliveryFee =
-      fulfillment === 'pickup' ? 0 : Math.max(0, Number(requestedDeliveryFee) || 0);
+    const ratePerKm = Math.max(0, Number(settings?.deliveryRatePerKm ?? 10) || 0);
+    const minFee = Math.max(0, Number(settings?.minDeliveryFee ?? 0) || 0);
+    const activeCity = (settings?.serviceCities || []).find((c) => c.active !== false);
+    const computedDist =
+      fulfillment === 'pickup'
+        ? 0
+        : computeDistanceKm(customerCoords, activeCity) ??
+          (Number.isFinite(Number(distanceKm)) && Number(distanceKm) >= 0
+            ? Number(distanceKm)
+            : null);
+
+    let deliveryFee = 0;
+    if (fulfillment !== 'pickup') {
+      if (computedDist !== null) {
+        deliveryFee = Math.max(minFee, Math.round(computedDist * ratePerKm));
+      } else {
+        deliveryFee = Math.max(minFee, Math.round(Number(requestedDeliveryFee) || 0));
+      }
+    }
     const total = subtotal + deliveryFee;
+    const normalizedMethod = ['UPI', 'Card', 'COD'].includes(paymentMethod)
+      ? paymentMethod
+      : 'COD';
+    const paymentStatus =
+      normalizedMethod === 'UPI' ? 'awaiting_verification' : 'cod';
 
     const session = verifySessionPayload(getBearerToken(req));
     const order = await Order.create({
@@ -1243,9 +1300,11 @@ app.post('/api/orders', async (req, res) => {
       ...(session?.phone ? { accountPhone: session.phone } : {}),
       deliveryAddress: deliveryAddress.trim(),
       ...(customerCoords ? { customerCoords } : {}),
-      ...(distanceKm !== undefined ? { distanceKm } : {}),
+      ...(computedDist !== null ? { distanceKm: computedDist } : {}),
       fulfillment: fulfillment === 'pickup' ? 'pickup' : 'delivery',
-      paymentMethod: ['UPI', 'Card', 'COD'].includes(paymentMethod) ? paymentMethod : 'COD',
+      paymentMethod: normalizedMethod,
+      paymentStatus,
+      upiRef: normalizedMethod === 'UPI' ? String(upiRef || '').trim().slice(0, 60) : '',
       items: normalizedItems,
       subtotal,
       deliveryFee,
