@@ -4,7 +4,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import cors from 'cors';
 import mongoose from 'mongoose';
-import webPush from 'web-push';
+import * as webPush from 'web-push';
 import { Server } from 'socket.io';
 import {
   Customer,
