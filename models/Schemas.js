@@ -242,6 +242,19 @@ const KitchenSettingsSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+const PushSubscriptionSchema = new mongoose.Schema(
+  {
+    endpoint: { type: String, required: true, unique: true, index: true },
+    keys: {
+      p256dh: { type: String, required: true },
+      auth: { type: String, required: true },
+    },
+    ownerEmail: { type: String, default: '', lowercase: true, trim: true, index: true },
+    userAgent: { type: String, default: '' },
+  },
+  { timestamps: true }
+);
+
 export const Dish = mongoose.model('Dish', DishSchema);
 export const Order = mongoose.model('Order', OrderSchema);
 export const Customer = mongoose.model('Customer', CustomerSchema);
@@ -253,3 +266,4 @@ export const LoanTransaction = mongoose.model('LoanTransaction', LoanTransaction
 export const Inventory = mongoose.model('Inventory', InventorySchema);
 export const PrepTask = mongoose.model('PrepTask', PrepTaskSchema);
 export const KitchenSettings = mongoose.model('KitchenSettings', KitchenSettingsSchema);
+export const PushSubscription = mongoose.model('PushSubscription', PushSubscriptionSchema);

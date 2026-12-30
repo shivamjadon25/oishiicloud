@@ -4,6 +4,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import cors from 'cors';
 import mongoose from 'mongoose';
+import webPush from 'web-push';
 import { Server } from 'socket.io';
 import {
   Customer,
@@ -17,6 +18,7 @@ import {
   Order,
   OtpCode,
   PrepTask,
+  PushSubscription,
 } from './models/Schemas.js';
 import { seedIfEmpty } from './seed.js';
 
@@ -26,6 +28,68 @@ const KITCHEN_TIMEZONE = process.env.KITCHEN_TIMEZONE || 'Asia/Kolkata';
 const AUTH_SECRET =
   process.env.AUTH_SECRET ||
   crypto.createHash('sha256').update(MONGODB_URI || 'oishii-dev').digest('hex');
+const OWNER_EMAILS = (process.env.OWNER_EMAILS || '')
+  .split(',')
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+const VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || '').trim();
+const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
+const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:admin@oishiicloudbox.com').trim();
+const PUSH_CONFIGURED = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+
+if (PUSH_CONFIGURED) {
+  try {
+    webPush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+  } catch (err) {
+    console.error('Failed to configure Web Push VAPID details:', err?.message || err);
+  }
+}
+
+async function sendPushToOwners(payload) {
+  if (!PUSH_CONFIGURED) return { sent: 0, failed: 0, skipped: true };
+  const subs = await PushSubscription.find().lean();
+  if (!subs.length) return { sent: 0, failed: 0 };
+
+  const body = JSON.stringify(payload);
+  let sent = 0;
+  let failed = 0;
+
+  await Promise.all(
+    subs.map(async (sub) => {
+      try {
+        await webPush.sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: sub.keys,
+          },
+          body
+        );
+        sent += 1;
+      } catch (err) {
+        failed += 1;
+        const status = err?.statusCode;
+        if (status === 404 || status === 410) {
+          await PushSubscription.deleteOne({ _id: sub._id }).catch(() => {});
+        }
+      }
+    })
+  );
+
+  return { sent, failed };
+}
+
+function buildOrderPushPayload(order) {
+  const itemSummary = (order.items || [])
+    .map((i) => `${i.qty}x ${i.name}`)
+    .join(', ');
+  return {
+    title: `New Order #${order.id} · ₹${order.total}`,
+    body: `${order.customerName || 'Customer'}${itemSummary ? ` — ${itemSummary}` : ''}`,
+    orderId: order.id,
+    tag: `order-${order.id}`,
+    url: '/',
+  };
+}
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const OTP_RESEND_MS = 30 * 1000; // 30 seconds
@@ -77,6 +141,9 @@ function createSessionToken(identity) {
           customerId: identity.customerId ? String(identity.customerId) : undefined,
           phone: identity.phone || undefined,
           email: identity.email || undefined,
+          role: identity.role || undefined,
+          name: identity.name || undefined,
+          avatar: identity.avatar || undefined,
         };
   const payload = Buffer.from(
     JSON.stringify({ ...normalized, exp: Date.now() + SESSION_TTL_MS })
@@ -114,6 +181,9 @@ function verifySessionPayload(token) {
       customerId: data.customerId || null,
       phone: data.phone || null,
       email: data.email || null,
+      role: data.role || null,
+      name: data.name || null,
+      avatar: data.avatar || null,
     };
   } catch {
     return null;
@@ -133,6 +203,21 @@ function requireAuth(req, res, next) {
   }
   req.auth = session;
   req.authPhone = session.phone;
+  next();
+}
+
+function requireOwner(req, res, next) {
+  const session = verifySessionPayload(getBearerToken(req));
+  if (!session || session.role !== 'owner') {
+    return res.status(401).json({ error: 'Owner sign-in required.' });
+  }
+  if (
+    OWNER_EMAILS.length > 0 &&
+    (!session.email || !OWNER_EMAILS.includes(session.email.toLowerCase()))
+  ) {
+    return res.status(403).json({ error: 'This account is not authorized as an owner.' });
+  }
+  req.owner = session;
   next();
 }
 
@@ -421,8 +506,8 @@ app.get('/health', (_req, res) => {
   });
 });
 
-// Single bootstrap endpoint for fast mobile startup
-app.get('/api/bootstrap', async (_req, res) => {
+// Single bootstrap endpoint for fast owner startup
+app.get('/api/bootstrap', requireOwner, async (_req, res) => {
   try {
     const [
       dishes,
@@ -456,6 +541,136 @@ app.get('/api/bootstrap', async (_req, res) => {
       loanParties,
       loanTransactions,
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- Owner Google Sign-In & Web Push ----------------
+app.post('/api/owner/auth/google', async (req, res) => {
+  try {
+    const credential = String(req.body?.credential || '').trim();
+    if (!credential) {
+      return res.status(400).json({ error: 'Missing Google sign-in credential.' });
+    }
+
+    const verifyResp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
+    );
+    const info = await verifyResp.json().catch(() => ({}));
+    if (!verifyResp.ok || !info?.sub || !info?.email) {
+      return res.status(401).json({ error: 'Invalid or expired Google sign-in token.' });
+    }
+
+    const expectedClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+    if (expectedClientId && info.aud !== expectedClientId) {
+      return res.status(401).json({ error: 'Google token audience mismatch.' });
+    }
+    if (info.email_verified !== 'true' && info.email_verified !== true) {
+      return res.status(401).json({ error: 'Google email is not verified.' });
+    }
+
+    const email = String(info.email).toLowerCase();
+    if (OWNER_EMAILS.length === 0) {
+      return res.status(403).json({
+        error: 'OWNER_EMAILS is not configured on the server. Add your Google email to OWNER_EMAILS in backend env.',
+      });
+    }
+    if (!OWNER_EMAILS.includes(email)) {
+      return res.status(403).json({
+        error: `${email} is not authorized to access Oishii Owner.`,
+      });
+    }
+
+    const owner = {
+      email,
+      name: info.name || email.split('@')[0],
+      avatar: info.picture || '',
+    };
+
+    const token = createSessionToken({
+      sub: `owner:${email}`,
+      email,
+      role: 'owner',
+      name: owner.name,
+      avatar: owner.avatar,
+    });
+
+    res.json({ token, owner, pushConfigured: PUSH_CONFIGURED });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Owner Google sign-in failed.' });
+  }
+});
+
+app.get('/api/owner/me', requireOwner, (req, res) => {
+  res.json({
+    owner: {
+      email: req.owner.email,
+      name: req.owner.name || req.owner.email?.split('@')[0] || 'Owner',
+      avatar: req.owner.avatar || '',
+    },
+    pushConfigured: PUSH_CONFIGURED,
+  });
+});
+
+app.get('/api/owner/push/public-key', requireOwner, (_req, res) => {
+  res.json({
+    publicKey: VAPID_PUBLIC_KEY,
+    configured: PUSH_CONFIGURED,
+  });
+});
+
+app.post('/api/owner/push/subscribe', requireOwner, async (req, res) => {
+  try {
+    const sub = req.body?.subscription || req.body;
+    const endpoint = String(sub?.endpoint || '').trim();
+    const p256dh = String(sub?.keys?.p256dh || '').trim();
+    const auth = String(sub?.keys?.auth || '').trim();
+    if (!endpoint || !p256dh || !auth) {
+      return res.status(400).json({ error: 'Invalid push subscription object.' });
+    }
+    await PushSubscription.findOneAndUpdate(
+      { endpoint },
+      {
+        endpoint,
+        keys: { p256dh, auth },
+        ownerEmail: (req.owner?.email || '').toLowerCase(),
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 300),
+      },
+      { upsert: true, new: true }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/owner/push/unsubscribe', requireOwner, async (req, res) => {
+  try {
+    const endpoint = String(req.body?.endpoint || '').trim();
+    if (endpoint) {
+      await PushSubscription.deleteOne({ endpoint });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/owner/push/test', requireOwner, async (_req, res) => {
+  try {
+    if (!PUSH_CONFIGURED) {
+      return res.status(400).json({
+        error: 'Web Push VAPID keys are not configured on the server yet.',
+      });
+    }
+    const result = await sendPushToOwners({
+      title: 'Oishii Owner · Test Alert',
+      body: 'Background order notifications are working!',
+      tag: 'oishii-test',
+      url: '/',
+    });
+    res.json({ ok: true, ...result });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -902,7 +1117,7 @@ app.post('/api/customers/login', async (req, res) => {
 });
 
 // Dishes CRUD
-app.post('/api/dishes', async (req, res) => {
+app.post('/api/dishes', requireOwner, async (req, res) => {
   try {
     const dish = await Dish.create({
       ...req.body,
@@ -915,7 +1130,7 @@ app.post('/api/dishes', async (req, res) => {
   }
 });
 
-app.patch('/api/dishes/:id', async (req, res) => {
+app.patch('/api/dishes/:id', requireOwner, async (req, res) => {
   try {
     const updated = await Dish.findOneAndUpdate(
       { id: req.params.id },
@@ -1041,13 +1256,14 @@ app.post('/api/orders', async (req, res) => {
     const orders = await Order.find().sort({ createdAt: -1 }).limit(100).lean();
     io.emit('orders:updated', orders);
     emitOrderRooms(order);
+    sendPushToOwners(buildOrderPushPayload(order)).catch(() => {});
     res.status(201).json(sanitizeOrderForPublic(order));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-app.patch('/api/orders/:id', async (req, res) => {
+app.patch('/api/orders/:id', requireOwner, async (req, res) => {
   try {
     const prev = await Order.findOne({ id: req.params.id }).lean();
     if (!prev) return res.status(404).json({ error: 'Order not found' });
@@ -1088,7 +1304,7 @@ app.patch('/api/orders/:id', async (req, res) => {
 });
 
 // Earnings & Expenses
-app.post('/api/earnings', async (req, res) => {
+app.post('/api/earnings', requireOwner, async (req, res) => {
   try {
     const doc = await Earning.create({ ...req.body, id: `earn-${Date.now()}` });
     const earnings = await Earning.find().sort({ createdAt: -1 }).limit(100).lean();
@@ -1099,7 +1315,7 @@ app.post('/api/earnings', async (req, res) => {
   }
 });
 
-app.delete('/api/earnings/:id', async (req, res) => {
+app.delete('/api/earnings/:id', requireOwner, async (req, res) => {
   const existing = await Earning.findOne({ id: req.params.id }).lean();
   await Earning.deleteOne({ id: req.params.id });
   if (existing?.loanTxId) {
@@ -1121,7 +1337,7 @@ app.delete('/api/earnings/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/expenses', async (req, res) => {
+app.post('/api/expenses', requireOwner, async (req, res) => {
   try {
     const doc = await Expense.create({ ...req.body, id: `exp-${Date.now()}` });
     const expenses = await Expense.find().sort({ createdAt: -1 }).limit(200).lean();
@@ -1132,7 +1348,7 @@ app.post('/api/expenses', async (req, res) => {
   }
 });
 
-app.delete('/api/expenses/:id', async (req, res) => {
+app.delete('/api/expenses/:id', requireOwner, async (req, res) => {
   const existing = await Expense.findOne({ id: req.params.id }).lean();
   await Expense.deleteOne({ id: req.params.id });
   if (existing?.loanTxId) {
@@ -1164,7 +1380,7 @@ async function broadcastLoans() {
   return { parties, transactions };
 }
 
-app.get('/api/loans', async (_req, res) => {
+app.get('/api/loans', requireOwner, async (_req, res) => {
   try {
     const [parties, transactions] = await Promise.all([
       LoanParty.find().sort({ createdAt: -1 }).lean(),
@@ -1176,7 +1392,7 @@ app.get('/api/loans', async (_req, res) => {
   }
 });
 
-app.post('/api/loans/parties', async (req, res) => {
+app.post('/api/loans/parties', requireOwner, async (req, res) => {
   try {
     const name = String(req.body?.name || '').trim();
     if (!name) return res.status(400).json({ error: 'Party name is required.' });
@@ -1196,7 +1412,7 @@ app.post('/api/loans/parties', async (req, res) => {
   }
 });
 
-app.patch('/api/loans/parties/:id', async (req, res) => {
+app.patch('/api/loans/parties/:id', requireOwner, async (req, res) => {
   try {
     const updates = {};
     if (req.body?.name !== undefined) updates.name = String(req.body.name).trim();
@@ -1220,7 +1436,7 @@ app.patch('/api/loans/parties/:id', async (req, res) => {
   }
 });
 
-app.delete('/api/loans/parties/:id', async (req, res) => {
+app.delete('/api/loans/parties/:id', requireOwner, async (req, res) => {
   try {
     const partyId = req.params.id;
     const txs = await LoanTransaction.find({ partyId }).lean();
@@ -1247,7 +1463,7 @@ app.delete('/api/loans/parties/:id', async (req, res) => {
   }
 });
 
-app.post('/api/loans/transactions', async (req, res) => {
+app.post('/api/loans/transactions', requireOwner, async (req, res) => {
   try {
     const partyId = String(req.body?.partyId || '').trim();
     const direction = req.body?.direction === 'out' ? 'out' : 'in';
@@ -1355,7 +1571,7 @@ app.post('/api/loans/transactions', async (req, res) => {
   }
 });
 
-app.delete('/api/loans/transactions/:id', async (req, res) => {
+app.delete('/api/loans/transactions/:id', requireOwner, async (req, res) => {
   try {
     const tx = await LoanTransaction.findOne({ id: req.params.id }).lean();
     if (!tx) return res.status(404).json({ error: 'Transaction not found.' });
@@ -1389,7 +1605,7 @@ app.delete('/api/loans/transactions/:id', async (req, res) => {
 });
 
 // Inventory & Prep Tasks
-app.post('/api/inventory', async (req, res) => {
+app.post('/api/inventory', requireOwner, async (req, res) => {
   try {
     const { logExpense = true, ...fields } = req.body || {};
     const stock = Math.max(0, Number(fields.stock) || 0);
@@ -1432,7 +1648,7 @@ app.post('/api/inventory', async (req, res) => {
   }
 });
 
-app.patch('/api/inventory/:id', async (req, res) => {
+app.patch('/api/inventory/:id', requireOwner, async (req, res) => {
   try {
     const prev = await Inventory.findOne({ id: req.params.id }).lean();
     if (!prev) return res.status(404).json({ error: 'Inventory item not found.' });
@@ -1492,7 +1708,7 @@ app.patch('/api/inventory/:id', async (req, res) => {
   }
 });
 
-app.delete('/api/inventory/:id', async (req, res) => {
+app.delete('/api/inventory/:id', requireOwner, async (req, res) => {
   try {
     await Inventory.deleteOne({ id: req.params.id });
     const inventory = await Inventory.find().sort({ createdAt: -1 }).lean();
@@ -1503,12 +1719,12 @@ app.delete('/api/inventory/:id', async (req, res) => {
   }
 });
 
-app.post('/api/tasks', async (req, res) => {
+app.post('/api/tasks', requireOwner, async (req, res) => {
   const doc = await PrepTask.create({ ...req.body, id: `task-${Date.now()}` });
   res.status(201).json(doc);
 });
 
-app.patch('/api/tasks/:id', async (req, res) => {
+app.patch('/api/tasks/:id', requireOwner, async (req, res) => {
   const updated = await PrepTask.findOneAndUpdate(
     { id: req.params.id },
     { $set: req.body },
@@ -1518,7 +1734,7 @@ app.patch('/api/tasks/:id', async (req, res) => {
 });
 
 // Kitchen Settings (Open/Closed, Operating Hours, Service Cities)
-app.patch('/api/settings', async (req, res) => {
+app.patch('/api/settings', requireOwner, async (req, res) => {
   try {
     const settings = await KitchenSettings.findOneAndUpdate(
       { key: 'default' },
