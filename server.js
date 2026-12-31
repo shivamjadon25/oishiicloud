@@ -1179,6 +1179,17 @@ app.patch('/api/dishes/:id', requireOwner, async (req, res) => {
   }
 });
 
+app.delete('/api/dishes/:id', requireOwner, async (req, res) => {
+  try {
+    const deleted = await Dish.findOneAndDelete({ id: req.params.id }).lean();
+    if (!deleted) return res.status(404).json({ error: 'Dish not found' });
+    await emitDishesUpdated();
+    res.json({ ok: true, id: req.params.id });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // Public order tracking & customer history
 app.get('/api/orders/track/:id', async (req, res) => {
   try {
